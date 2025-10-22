@@ -1,0 +1,468 @@
+# Scaler Onboarding — Monorepo Plan & Dev-Ready Scaffold
+
+> Monorepo: **Node.js backend** + **React frontend** + **Tailwind CSS** + **PostgreSQL**
+
+I made this as a single hand-off document. It contains:
+
+* Project goals & high-level architecture
+* File tree for the monorepo
+* Env vars & permissions required
+* Prisma schema & SQL migrations
+* Key backend code snippets (Auth, email generation, Google Workspace create/suspend, Slack deactivate)
+* Frontend auth flow (Google OAuth -> JWT) and dashboard feature list
+* API contract (endpoints + payloads)
+* Replit deployment notes and dev checklist
+* `roles.yml` example and sample Google Apps Script webhook
+
+---
+
+## 1 — Goals
+
+* Read candidate rows from Google Sheet (via webhook from Apps Script) and create onboarding jobs.
+* Automatically generate unique email per role rules, create Google Workspace account, invite to Slack, create Snipe-IT user and optionally assign asset.
+* Provide internal dashboard (React) to show job timeline, logs, allow manual override, retries, and admin actions: **suspend Google Workspace user** and **deactivate Slack user**.
+* Use PostgreSQL for persistence, Prisma as ORM, and host on Replit.
+* Authentication: Google OAuth for login + backend-issued JWT for API auth.
+
+---
+
+## 2 — High-level architecture
+
+* `frontend/` — React + Vite + Tailwind. Login button uses Google OAuth endpoint on backend.
+* `backend/` — Node.js + Express. Handles webhook, job queue, integrations, and JWT auth.
+* `db/` — PostgreSQL (external or Replit Postgres). Use `DATABASE_URL`.
+* `roles.yml` — role-based email patterns and defaults.
+* `scripts/google-apps-script` — Apps Script to POST webhook to backend.
+
+---
+
+## 3 — File tree (suggested)
+
+```
+onboarding-monorepo/
+├─ README.md
+├─ roles.yml
+├─ .replit
+├─ package.json
+├─ backend/
+│  ├─ package.json
+│  ├─ src/
+│  │  ├─ index.ts
+│  │  ├─ app.ts
+│  │  ├─ routes/
+│  │  │  ├─ webhook.ts
+│  │  │  ├─ auth.ts
+│  │  │  ├─ jobs.ts
+│  │  │  └─ admin.ts
+│  │  ├─ services/
+│  │  │  ├─ googleWorkspace.ts
+│  │  │  ├─ slack.ts
+│  │  │  ├─ snipeit.ts
+│  │  │  └─ emailGen.ts
+│  │  ├─ jobs/
+│  │  │  └─ onboardingProcessor.ts
+│  │  ├─ prisma/
+│  │  │  └─ client.ts
+│  │  └─ utils/
+│  │     ├─ logger.ts
+│  │     └─ idempotency.ts
+│  └─ prisma/schema.prisma
+├─ frontend/
+│  ├─ package.json
+│  ├─ index.html
+│  ├─ src/
+│  │  ├─ main.tsx
+│  │  ├─ App.tsx
+│  │  ├─ pages/
+│  │  │  ├─ Login.tsx
+│  │  │  ├─ Dashboard.tsx
+│  │  │  └─ JobDetail.tsx
+│  │  ├─ components/
+│  │  │  ├─ JobRow.tsx
+│  │  │  └─ LogPanel.tsx
+│  │  └─ lib/api.ts
+│  └─ tailwind.config.cjs
+└─ scripts/
+   └─ google-apps-script.js
+```
+
+---
+
+## 4 — Env vars (all required)
+
+```
+# Google
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GOOGLE_OAUTH_REDIRECT=/api/auth/google/callback    # relative route
+GOOGLE_SERVICE_ACCOUNT_JSON= (JSON string for Admin SDK impersonation)
+GOOGLE_ADMIN_ACCOUNT=admin@scaler.com  # impersonation target
+
+# JWT
+JWT_SECRET=
+JWT_EXPIRES_IN=1h
+
+# DB
+DATABASE_URL=postgresql://user:pass@host:5432/dbname
+
+# Slack
+SLACK_BOT_TOKEN=
+SLACK_SCIM_TOKEN=        # if using SCIM for deactivate (Admin required)
+SLACK_ADMIN_CHANNEL_ID=  # notifications channel
+
+# Snipe-IT
+SNIPEIT_BASE_URL=
+SNIPEIT_API_TOKEN=
+
+# App
+WEBHOOK_SECRET=        # used to verify Apps Script requests
+FRONTEND_BASE_URL=https://your-repl-url
+BACKEND_BASE_URL=https://your-repl-url
+
+# Optional
+NODE_ENV=production
+```
+
+Store all secrets in Replit Secrets or environment variables.
+
+---
+
+## 5 — Database schema (Prisma)
+
+`backend/prisma/schema.prisma`:
+
+```prisma
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id             Int      @id @default(autoincrement())
+  candidateId    String?  @unique
+  firstName      String
+  lastName       String
+  role           String
+  designation    String?
+  email          String   @unique
+  workspaceId    String?  @unique
+  slackId        String?
+  snipeUserId    Int?
+  assetSerial    String?
+  status         String   @default("pending")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  jobs           Job[]
+}
+
+model Job {
+  id         Int      @id @default(autoincrement())
+  user       User     @relation(fields: [userId], references: [id])
+  userId     Int
+  type       String
+  status     String
+  details    Json?
+  attempts   Int      @default(0)
+  lastError  String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  logs       Log[]
+}
+
+model Log {
+  id        Int      @id @default(autoincrement())
+  job       Job      @relation(fields: [jobId], references: [id])
+  jobId     Int
+  level     String
+  message   String
+  data      Json?
+  createdAt DateTime @default(now())
+}
+```
+
+Run `npx prisma migrate dev --name init` to generate migrations.
+
+---
+
+## 6 — Key backend pieces (TypeScript examples)
+
+> **Note:** these are minimal snippets — treat them as templates to paste into `backend/src/services`.
+
+### 6.1 Prisma client (`backend/src/prisma/client.ts`)
+
+```ts
+import { PrismaClient } from '@prisma/client';
+export const prisma = new PrismaClient();
+```
+
+### 6.2 Email generation (roles.yml loader)
+
+`backend/src/services/emailGen.ts`
+
+```ts
+import fs from 'fs';
+import yaml from 'js-yaml';
+
+const roles = yaml.load(fs.readFileSync('./roles.yml', 'utf8')) as any;
+
+export function generateEmail(firstName: string, lastName: string, roleName: string) {
+  const role = roles.roles[roleName] || {};
+  const pattern = role.email_pattern || '{firstname}.{lastname}';
+  const domain = roles.defaults.email_domain || 'scaler.com';
+  const clean = (s: string) => s.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  let email = pattern
+    .replace('{firstname}', clean(firstName))
+    .replace('{lastname}', clean(lastName));
+  return `${email}@${domain}`;
+}
+```
+
+### 6.3 Check and resolve collisions (pseudocode)
+
+* Try `generateEmail` -> check Google Directory API if primaryEmail exists.
+* If exists, append numeric suffix or switch pattern (e.g., `{firstname}{n}`) up to N attempts.
+* Persist chosen email.
+
+### 6.4 Google Workspace user create & suspend (using googleapis)
+
+`backend/src/services/googleWorkspace.ts`
+
+```ts
+import { google } from 'googleapis';
+
+// Use JWT client with service account and subject (impersonation)
+export function getAdminDirectoryClient(serviceAccountJson: string, subject: string) {
+  const key = JSON.parse(serviceAccountJson);
+  const jwt = new google.auth.JWT(
+    key.client_email,
+    undefined,
+    key.private_key,
+    ['https://www.googleapis.com/auth/admin.directory.user'],
+    subject,
+  );
+  return google.admin({ version: 'directory_v1', auth: jwt });
+}
+
+export async function createUser(adminClient, userPayload) {
+  return adminClient.users.insert({ requestBody: userPayload });
+}
+
+export async function suspendUser(adminClient, userKey) {
+  return adminClient.users.update({ userKey, requestBody: { suspended: true } });
+}
+
+export async function reactivateUser(adminClient, userKey) {
+  return adminClient.users.update({ userKey, requestBody: { suspended: false } });
+}
+```
+
+**Important:** the service account JSON must be granted Domain-wide Delegation and the `GOOGLE_ADMIN_ACCOUNT` is the subject you impersonate.
+
+### 6.5 Slack deactivate (SCIM)
+
+If your Slack plan supports SCIM, use the SCIM API to deactivate or delete users. Example (axios):
+
+```ts
+import axios from 'axios';
+
+export async function deactivateSlackUser(scimToken: string, slackUserId: string) {
+  const url = `https://api.slack.com/scim/v1/Users/${slackUserId}`;
+  return axios.patch(url, { active: false }, {
+    headers: { Authorization: `Bearer ${scimToken}`, 'Content-Type': 'application/json' }
+  });
+}
+```
+
+If SCIM isn't available, use admin API or invite removal methods depending on your workspace.
+
+---
+
+## 7 — Auth: Google OAuth + JWT
+
+Flow:
+
+1. User clicks "Sign in with Google" on frontend.
+2. Backend endpoint `GET /api/auth/google` redirects to Google OAuth consent (with `GOOGLE_CLIENT_ID/SECRET`).
+3. Callback `GET /api/auth/google/callback` receives code; backend fetches tokens and user profile (email). Verify that email is an allowed domain (scaler.com) and the user is in an allowlist (optional).
+4. Backend issues a JWT (signed with `JWT_SECRET`) containing `sub`, `email`, `name`, `roles`.
+5. Frontend stores JWT in secure cookie (httpOnly) or memory and uses it for API requests.
+
+**Why JWT + Google?** Google OAuth is used for login & admin authorization; JWT is practical for API sessions instead of doing OAuth on every request.
+
+---
+
+## 8 — API endpoints
+
+**Auth**
+
+* `GET /api/auth/google` → redirect user to Google consent
+* `GET /api/auth/google/callback` → receives code, generates JWT, sets cookie, redirects to frontend
+
+**Webhook**
+
+* `POST /api/webhook/candidate` → payload from Apps Script. Validates `WEBHOOK_SECRET`, creates or updates candidate record, enqueues job. Returns job id.
+
+**Jobs**
+
+* `GET /api/jobs?status=` → list jobs (requires JWT)
+* `GET /api/jobs/:id` → job details + logs
+* `POST /api/jobs/:id/retry` → retry failed step (admin only)
+
+**Admin**
+
+* `POST /api/admin/suspend-user` `{ email }` → suspends Workspace user and marks DB
+* `POST /api/admin/deactivate-slack` `{ slackId }` → deactivates Slack account via SCIM
+* `POST /api/admin/override-email` `{ candidateId, newEmail }` → override chosen email
+
+All endpoints should validate JWT and role-based authorization (e.g., only IT role can call admin endpoints).
+
+---
+
+## 9 — Frontend behaviour & components
+
+* **Login.tsx**: triggers `/api/auth/google` flow
+* **Dashboard.tsx**: shows table of upcoming joiners and status chips
+* **JobDetail.tsx**: shows timeline of steps and logs with buttons: `Retry`, `Override Email`, `Suspend User`, `Deactivate Slack`.
+* **Config page**: edit `roles.yml` (for small teams, editing file via UI can be allowed — but ensure only admins can change)
+
+JWT usage: include Authorization header `Bearer <token>` or store token in httpOnly cookie and backend reads cookie.
+
+---
+
+## 10 — Jobs & worker
+
+To keep UI responsive and avoid long request timeouts, implement background job processing using an internal job table and a worker loop in the backend process (or a separate worker process). On Replit, you can run both in the same process using `setInterval` or use a queue library.
+
+Job steps:
+
+1. `create_workspace_user`
+2. `invite_slack`
+3. `create_snipe_user`
+4. `assign_asset`
+
+Each step is idempotent and logs results to `Log` entries. If a step fails, worker increments attempts and schedules retry.
+
+---
+
+## 11 — roles.yml example
+
+```yaml
+defaults:
+  email_domain: scaler.com
+  email_case: lower
+  slack_channel: "#onboarding"
+  default_org_unit: "Employees"
+
+roles:
+  "Remote Instructor":
+    email_pattern: "{firstname}_1"
+    org_unit: "Instructors/Remote"
+    slack_groups: ["instructors"]
+  "Engineering":
+    email_pattern: "{firstname}.{lastname}"
+    org_unit: "Engineering"
+    slack_groups: ["eng-all", "eng-new"]
+```
+
+---
+
+## 12 — Google Apps Script webhook (scripts/google-apps-script.js)
+
+```javascript
+function onEdit(e) {
+  var sheet = e.source.getActiveSheet();
+  var headers = sheet.getRange(1,1,1,sheet.getLastColumn()).getValues()[0];
+  var row = e.range.getRow();
+  if (row === 1) return; // header
+  var rowValues = sheet.getRange(row,1,1,sheet.getLastColumn()).getValues()[0];
+
+  var payload = { headers: headers, row: rowValues };
+  var url = PropertiesService.getScriptProperties().getProperty('WEBHOOK_URL');
+  var secret = PropertiesService.getScriptProperties().getProperty('WEBHOOK_SECRET');
+
+  payload.secret = secret;
+
+  var options = {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  };
+
+  UrlFetchApp.fetch(url, options);
+}
+```
+
+Set `WEBHOOK_URL` and `WEBHOOK_SECRET` in Script Properties.
+
+---
+
+## 13 — Replit deployment notes
+
+* Create one Repl for the monorepo (Node). Use its web server to serve both backend API and frontend static assets (or run Vite dev server during development).
+* Add environment secrets through Replit Secrets.
+* For persistent DB use external Postgres (recommended) or Replit Postgres.
+* Use `pnpm` or `npm` workspaces; Replit's main `package.json` can run `concurrently` for `backend` and `frontend` in development.
+* Add `always-on` if your Replit plan allows to keep worker running.
+
+---
+
+## 14 — Security & permissions checklist
+
+* Google Service Account: enable Admin SDK and grant domain-wide delegation to impersonate `GOOGLE_ADMIN_ACCOUNT`.
+* Slack SCIM: needs Enterprise Grid or paid plan with SCIM enabled. Otherwise use alternate admin APIs.
+* Restrict the Apps Script webhook secret; validate incoming requests in backend.
+* Protect admin endpoints with RBAC (check `roles` claim in JWT).
+* Log sensitive errors but do not store plain service account JSON in DB.
+
+---
+
+## 15 — Developer hand-off checklist (what to implement next)
+
+1. Create repo using the file tree above.
+2. Implement Prisma schema and run migrations.
+3. Implement Google OAuth & JWT creation endpoints.
+4. Implement worker loop & basic job processors for create_workspace_user + invite_slack + create_snipe_user.
+5. Implement frontend pages: Login, Dashboard, JobDetail.
+6. Wire roles.yml loader + email generation with collision checks against Google Directory API.
+7. Add admin endpoints: suspend user, deactivate slack, override email.
+8. Test thoroughly in a staging workspace for Google/Slack/Snipe-IT.
+
+---
+
+## 16 — Example admin action: suspend user (full flow)
+
+1. Admin clicks `Suspend User` in JobDetail.
+2. Frontend POSTs to `/api/admin/suspend-user` with `{ email }`.
+3. Backend verifies admin JWT and calls `suspendUser(adminClient, email)`.
+4. On success: set `users.status = 'suspended'`, add a job/log, and post Slack notification to ADMIN channel.
+
+Sample Express handler:
+
+```ts
+app.post('/api/admin/suspend-user', authMiddleware('admin'), async (req, res) => {
+  const { email } = req.body;
+  try {
+    const adminClient = getAdminDirectoryClient(process.env.GOOGLE_SERVICE_ACCOUNT_JSON, process.env.GOOGLE_ADMIN_ACCOUNT);
+    await suspendUser(adminClient, email);
+    // Update DB status
+    await prisma.user.update({ where: { email }, data: { status: 'suspended' } });
+    // Post slack notification (notify admins)
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+```
+
+---
+
+## 17 — Quick-testing tips
+
+* Add `DRY_RUN=true` env var to make worker *not* call external APIs and only log actions. Use for integration testing.
+* Use a staging Google domain or a test user list to avoid creating live accounts during development.
+* Provide unit tests for email generation collisions.

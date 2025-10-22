@@ -1,0 +1,39 @@
+# Scaler Onboarding - Roles Configuration
+# Defines email patterns and settings for different roles
+
+defaults:
+  email_domain: scaler.com
+  email_case: lower
+  slack_channel: "#onboarding"
+  default_org_unit: "Employees"
+
+roles:
+  "Remote Instructor":
+    email_pattern: "{firstname}.{lastname}_1"
+    org_unit: "Instructors/Remote"
+    slack_groups: ["instructors"]
+    
+  "Engineering":
+    email_pattern: "{firstname}.{lastname}"
+    org_unit: "Engineering"
+    slack_groups: ["eng-all", "eng-new"]
+    
+  "Sales":
+    email_pattern: "{firstname}.{lastname}"
+    org_unit: "Sales"
+    slack_groups: ["sales"]
+    
+  "Marketing":
+    email_pattern: "{firstname}.{lastname}"
+    org_unit: "Marketing"
+    slack_groups: ["marketing"]
+    
+  "Operations":
+    email_pattern: "{firstname}.{lastname}"
+    org_unit: "Operations"
+    slack_groups: ["ops"]
+    
+  "Support":
+    email_pattern: "{firstname}.{lastname}"
+    org_unit: "Support"
+    slack_groups: ["support"]
